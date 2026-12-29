@@ -249,3 +249,54 @@ def test_bundle_includes_full_group_history_transcript(env):
     out = sc.build_bundle("qingxia", sc.parse_as_of(AS_OF), None)
     assert "最近一轮群聊完整记录" in out
     assert "我没提到任何人的一句完整的话" in out
+
+
+def _long_transcript():
+    names = ["青霞", "至尊宝", "白晶晶", "唐三藏"] * 2
+    lines = ["话题（唐三藏主持）：一个需要慢慢说的话题？"]
+    for i, name in enumerate(names):
+        lines.append(f"{name}：第{i + 1}条发言" + "慢慢说" * 45 + f"结尾标记{i + 1}。")
+    return "\n".join(lines)
+
+
+def test_latest_round_transcript_over_900_chars_kept_complete(env):
+    """A two-round transcript (>900 chars, 8 speeches) must survive the
+    bundle whole: the latest round has its own protected space, the
+    900-char room budget applies only to older summaries."""
+    transcript = _long_transcript()
+    assert len(transcript) > 900
+    hist = env["ghome"] / "hidden_files" / "group-history.jsonl"
+    hist.write_text(json.dumps({
+        "round_key": "2026-11-15-晚",
+        "finished_at": 1794787800.0,
+        "transcript_text": transcript,
+    }, ensure_ascii=False) + "\n", encoding="utf-8")
+    out = sc.build_bundle("qingxia", sc.parse_as_of(AS_OF), None)
+    for line in transcript.splitlines():
+        assert line in out
+
+
+def test_latest_round_wins_over_old_room_summaries(env):
+    """Latest round + three old room rounds: if space is tight the old
+    summaries are compressed, never the latest complete transcript."""
+    transcript = _long_transcript()
+    hist = env["ghome"] / "hidden_files" / "group-history.jsonl"
+    hist.write_text(json.dumps({
+        "round_key": "2026-11-15-晚",
+        "finished_at": 1794787800.0,
+        "transcript_text": transcript,
+    }, ensure_ascii=False) + "\n", encoding="utf-8")
+    old = ""
+    for d in (13, 14, 15):
+        old += (
+            f"## 2026-11-{d} 20:00 [群聊·晚/主持：至尊宝]\n\n"
+            f"话题：旧话题{d}" + "旧" * 200 + "\n\n"
+            "⚔️ 青霞：旧的我说的" + "旧" * 200 + "\n\n"
+            "🐵 至尊宝：提到青霞的旧话" + "旧" * 200 + "\n\n"
+        )
+    (env["ghome"] / "room.md").write_text(old, encoding="utf-8")
+    out = sc.build_bundle("qingxia", sc.parse_as_of(AS_OF), None)
+    for line in transcript.splitlines():
+        assert line in out
+    # The old summaries, not the latest round, absorbed the budget cut.
+    assert "本节已截断" in out.split("最近一轮群聊完整记录")[0]

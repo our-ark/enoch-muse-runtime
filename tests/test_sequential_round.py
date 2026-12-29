@@ -303,3 +303,64 @@ def test_interrupt_leaves_dispatched_and_resume_no_redrop(mailboxes, tmp_path):
     assert len(drops) == 8
     assert [a for a, _ in drops].count(first_agent) == 2  # r1 once + r2 once
     assert all(e["status"] == "replied" for e in result["entries"])
+
+
+def test_unrelated_reply_untouched_not_late(mailboxes, tmp_path):
+    """A reply belonging to another task (in_reply_to seq this round
+    never dispatched) must be left completely alone: no late record,
+    no on_reply bookkeeping (.delivered / chat-replies.log in
+    production), however many wait windows see it; the real replies
+    still collect normally."""
+    target = "zhizunbao"
+    stop = threading.Event()
+    handled = []
+
+    def responder(agent):
+        inbox = Path(gc.AGENTS[agent]["mailbox"]) / "chat_inbox"
+        outbox = Path(gc.AGENTS[agent]["mailbox"]) / "chat_outbox"
+        seen = set()
+        while not stop.is_set():
+            for f in sorted(inbox.glob("[0-9]*.json")):
+                if f.name in seen:
+                    continue
+                seen.add(f.name)
+                payload = json.loads(f.read_text(encoding="utf-8"))
+                if agent == target and not (outbox / "unrelated.json").exists():
+                    # Another task's reply lands during our wait window.
+                    (outbox / "unrelated.json").write_text(json.dumps(
+                        {"text": "无关任务的回复",
+                         "in_reply_to": "chat-99999"},
+                        ensure_ascii=False), encoding="utf-8")
+                    time.sleep(0.3)
+                text = "跳过" if "第二轮" in payload["text"] else REPLIES[agent]
+                (outbox / f"reply-{agent}-{payload['seq']}.json").write_text(
+                    json.dumps({"text": text,
+                                "in_reply_to": f"chat-{payload['seq']}"},
+                               ensure_ascii=False), encoding="utf-8")
+            time.sleep(0.05)
+
+    threads = [threading.Thread(target=responder, args=(a,), daemon=True)
+               for a in gc.GROUP_RING]
+    for t in threads:
+        t.start()
+    try:
+        result = gc.run_sequential_round(
+            host="tangsanzang", topic="无关回复测试", round_key="2026-12-28-晚",
+            log_path=tmp_path / "log.jsonl",
+            history_path=tmp_path / "history.jsonl",
+            round1_wait_s=5, round2_wait_s=5,
+            on_reply=lambda e: handled.append(e),
+        )
+    finally:
+        stop.set()
+    by = {(e["agent"], e["round_no"]): e for e in result["entries"]}
+    assert by[(target, 1)]["text"] == REPLIES[target]
+    assert "无关任务的回复" not in result["transcript_text"]
+    records = [json.loads(l) for l in (tmp_path / "log.jsonl").read_text().splitlines()]
+    assert [r for r in records if r["status"] == "late"] == []
+    assert all("无关任务的回复" not in (r.get("text") or "") for r in records)
+    # on_reply is what writes chat-replies.log and .delivered in
+    # production: the unrelated reply must never reach it, once or twice.
+    assert all(e.get("text") != "无关任务的回复" for e in handled)
+    outbox = Path(gc.AGENTS[target]["mailbox"]) / "chat_outbox"
+    assert not list(outbox.glob("unrelated*.delivered*"))

@@ -618,10 +618,17 @@ def build_bundle(agent: str, as_of: datetime, mailbox_override: str | None) -> s
             s3.append(f"  我说的：{snippet(sec['own'], 160)}")
         for name, txt in sec.get("mentions", []):
             s3.append(f"  {name}提到我：{snippet(txt, 160)}")
+    # The latest complete round gets its own protected block: it is
+    # never truncated by the room budget (a two-round transcript at
+    # ~130 chars per speech easily exceeds 900). Older room summaries
+    # above are compressed first if the bundle runs over (see below).
+    s3_latest: list[str] = []
     for hist in read_group_history(ghome, as_of):
         when = hist["ts"].strftime("%m-%d %H:%M") if hist["ts"] else "?"
-        s3.append(f"最近一轮群聊完整记录（{when}，{hist.get('round_key') or ''}，含第二轮）：")
-        s3.append(hist["transcript_text"])
+        s3_latest.append(f"最近一轮群聊完整记录（{when}，{hist.get('round_key') or ''}，含第二轮）：")
+        s3_latest.append(hist["transcript_text"])
+    if s3_latest:
+        s3_latest.append("")
     s3.append("")
 
     # 4. private exchanges
@@ -665,18 +672,44 @@ def build_bundle(agent: str, as_of: datetime, mailbox_override: str | None) -> s
         )
     s7.append("")
 
-    parts = head + [
-        truncate("\n".join(s1), BUDGETS["long_term"]),
-        truncate("\n".join(s2), BUDGETS["conversation"]),
-        truncate("\n".join(s3), BUDGETS["room"]),
-        truncate("\n".join(s4), BUDGETS["private"]),
-        truncate("\n".join(s5), BUDGETS["log"]),
-        truncate("\n".join(s6), BUDGETS["memory_logs"]),
-        truncate("\n".join(s7), BUDGETS["candidates"]),
+    # (text, budget, protected). The latest complete group round is
+    # protected: no section budget applies to it. If the whole bundle
+    # exceeds the cap, unprotected sections shrink -- older room
+    # summaries first, candidates last -- never the latest round.
+    sections: list[list] = [
+        ["\n".join(s1), BUDGETS["long_term"], False],
+        ["\n".join(s2), BUDGETS["conversation"], False],
+        ["\n".join(s3), BUDGETS["room"], False],
+        ["\n".join(s3_latest), None, True],
+        ["\n".join(s4), BUDGETS["private"], False],
+        ["\n".join(s5), BUDGETS["log"], False],
+        ["\n".join(s6), BUDGETS["memory_logs"], False],
+        ["\n".join(s7), BUDGETS["candidates"], False],
     ]
-    out = "\n".join(parts)
+    for sec in sections:
+        if sec[1] is not None:
+            sec[0] = truncate(sec[0], sec[1])
+
+    def assemble() -> str:
+        return "\n".join(head + [sec[0] for sec in sections if sec[0]])
+
+    out = assemble()
+    # Shrink order: old room summaries, logs, memory logs, own words,
+    # long-term, private, candidates. Floor keeps each section header.
+    for idx in (2, 5, 6, 1, 0, 4, 7):
+        if len(out) <= MAX_BUNDLE_CHARS:
+            break
+        excess = len(out) - MAX_BUNDLE_CHARS
+        floor = 120
+        if len(sections[idx][0]) > floor:
+            sections[idx][0] = truncate(
+                sections[idx][0], max(floor, len(sections[idx][0]) - excess)
+            )
+            out = assemble()
     if len(out) > MAX_BUNDLE_CHARS:
-        out = out[:MAX_BUNDLE_CHARS] + "\n[…bundle 已截断，超长部分未列出]"
+        # Only the protected latest round (plus section floors) can
+        # still overflow; keeping it complete wins over the cap.
+        out += "\n[…bundle 超长：最新一轮群聊完整保留，其余已压缩]"
     return out
 
 

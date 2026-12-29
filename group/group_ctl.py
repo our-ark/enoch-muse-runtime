@@ -632,19 +632,28 @@ def wait_reply(
     poll_s: float = 5.0,
     expect_seq=None,
     on_late=None,
+    known_seqs=None,
 ):
     """Poll the agent's chat_outbox for the reply to one delivery.
 
     Correlation is by in_reply_to == "chat-<seq>" (the daemon stamps
     every chat reply with the seq it answers). A new reply file that
-    answers some other delivery -- e.g. a round-1 reply arriving after
-    its wait timed out, during round 2 -- is NOT this turn's reply: it
-    is reported via on_late(item), marked seen, and polling continues
-    for the real reply or timeout. Without expect_seq, legacy
-    first-new-file behaviour is kept for old callers.
+    answers an earlier delivery of this same round -- e.g. a round-1
+    reply arriving after its wait timed out, during round 2 -- is NOT
+    this turn's reply: it is reported via on_late(item) and polling
+    continues for the real reply or timeout. A reply answering some
+    other task's delivery (its seq is not in known_seqs, the set of
+    seqs this round has dispatched to this agent) is not ours at all:
+    it is left completely untouched -- no late record, no .delivered
+    marker, no replies-log entry -- for its original handler. Without
+    expect_seq, legacy first-new-file behaviour is kept for old callers.
+
+    baseline_ids is mutated in place: ids seen in one wait window stay
+    seen in later windows of the same run, so nothing is processed
+    twice.
     """
     deadline = time.time() + timeout_s
-    seen = set(baseline_ids)
+    seen = baseline_ids
     while True:
         for item in collect_new(agent, 0):
             if item["id"] in seen:
@@ -652,7 +661,10 @@ def wait_reply(
             seen.add(item["id"])
             if expect_seq is None or item.get("in_reply_to") == f"chat-{expect_seq}":
                 return item
-            if on_late is not None:
+            if on_late is not None and (
+                known_seqs is None
+                or _seq_of(item.get("in_reply_to")) in known_seqs
+            ):
                 on_late(item)
         if time.time() >= deadline:
             return None
@@ -695,8 +707,11 @@ def run_sequential_round(
 
     Reliability rules (protocol section 8):
     - Replies correlate by in_reply_to == "chat-<seq>"; a late reply to
-      an earlier delivery is logged with status "late", never counted
-      as the current turn and never forwarded.
+      an earlier delivery of this round is logged with status "late",
+      never counted as the current turn and never forwarded. A reply
+      answering some other task's seq is not ours: untouched (no late
+      record, no .delivered, no replies-log entry), left for its
+      original handler, and never processed twice across wait windows.
     - round_key is the idempotency key: a (round_key, round_no, agent)
       turn already in the delivery log is never re-delivered. A turn
       with a final record is reused verbatim; a turn with only a
@@ -775,6 +790,10 @@ def run_sequential_round(
             wait_s,
             expect_seq=seq,
             on_late=lambda item: log_late(agent, item, round_no),
+            # Only replies answering a seq this round dispatched to
+            # this agent may be recorded late; anything else belongs
+            # to another task and is left for its original handler.
+            known_seqs={s for (a, s) in seq_turn if a == agent},
         )
 
     def take_turn(agent: str, round_no: int, wait_s: float) -> dict:
