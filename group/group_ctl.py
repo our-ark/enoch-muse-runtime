@@ -280,7 +280,15 @@ def collect_new(agent: str, since_ts: float):
         text = payload.get("text")
         if not isinstance(text, str) or not text.strip():
             continue
-        out.append({"id": child.stem, "mtime": mt, "text": text})
+        out.append(
+            {
+                "id": child.stem,
+                "mtime": mt,
+                "text": text,
+                "message_id": payload.get("message_id") or child.stem,
+                "in_reply_to": payload.get("in_reply_to"),
+            }
+        )
     return out
 
 
@@ -607,16 +615,64 @@ def drop_via_script(agent: str, text: str) -> int:
     return int(r.stdout.strip().splitlines()[-1])
 
 
-def wait_reply(agent: str, baseline_ids: set, timeout_s: float, poll_s: float = 5.0):
-    """Poll the agent's chat_outbox for a reply not in baseline_ids."""
+def _seq_of(in_reply_to):
+    """'chat-442' -> 442; anything else -> None."""
+    if isinstance(in_reply_to, str) and in_reply_to.startswith("chat-"):
+        try:
+            return int(in_reply_to[5:])
+        except ValueError:
+            return None
+    return None
+
+
+def wait_reply(
+    agent: str,
+    baseline_ids: set,
+    timeout_s: float,
+    poll_s: float = 5.0,
+    expect_seq=None,
+    on_late=None,
+):
+    """Poll the agent's chat_outbox for the reply to one delivery.
+
+    Correlation is by in_reply_to == "chat-<seq>" (the daemon stamps
+    every chat reply with the seq it answers). A new reply file that
+    answers some other delivery -- e.g. a round-1 reply arriving after
+    its wait timed out, during round 2 -- is NOT this turn's reply: it
+    is reported via on_late(item), marked seen, and polling continues
+    for the real reply or timeout. Without expect_seq, legacy
+    first-new-file behaviour is kept for old callers.
+    """
     deadline = time.time() + timeout_s
+    seen = set(baseline_ids)
     while True:
         for item in collect_new(agent, 0):
-            if item["id"] not in baseline_ids:
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            if expect_seq is None or item.get("in_reply_to") == f"chat-{expect_seq}":
                 return item
+            if on_late is not None:
+                on_late(item)
         if time.time() >= deadline:
             return None
         time.sleep(min(poll_s, max(0.0, deadline - time.time())))
+
+
+def _load_log_records(log_path: Path, round_key: str) -> list[dict]:
+    try:
+        lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if rec.get("round_key") == round_key:
+            out.append(rec)
+    return out
 
 
 def run_sequential_round(
@@ -637,28 +693,126 @@ def run_sequential_round(
     seq, reply id, timestamps) to log_path; the completed round's full
     transcript is appended to history_path for cross-round sync.
 
+    Reliability rules (protocol section 8):
+    - Replies correlate by in_reply_to == "chat-<seq>"; a late reply to
+      an earlier delivery is logged with status "late", never counted
+      as the current turn and never forwarded.
+    - round_key is the idempotency key: a (round_key, round_no, agent)
+      turn already in the delivery log is never re-delivered. A turn
+      with a final record is reused verbatim; a turn with only a
+      "dispatched" record (interrupted while waiting) resumes waiting
+      for that same seq instead of sending again.
+    - A "dispatched" log record is appended immediately after each
+      delivery, before waiting, so an interruption never leaves a
+      delivered message with no log record; the final status
+      (replied/skipped/timeout/late) is appended afterwards.
+
     drop_fn(agent, text) -> seq; collect_fn(agent, seq, wait_s) ->
     {"id":..., "text":...} or None. Both injectable for offline tests.
     on_reply(entry) is called as each reply lands (chat-replies.log /
     .delivered bookkeeping in production).
     """
     drop_fn = drop_fn or drop_via_script
-    baseline_holder: dict = {}
-    if collect_fn is None:
-        def collect_fn(agent, seq, wait_s):
-            return wait_reply(agent, baseline_holder.get(agent, set()), wait_s)
-
     order = speaking_order(host, round_key)
     entries: list[dict] = []
 
-    def take_turn(agent: str, round_no: int, wait_s: float) -> dict:
-        prompt = build_turn_prompt(
-            agent, host, topic, entries, round_no, previous_round
+    prior = _load_log_records(log_path, round_key)
+    final_by_turn = {}
+    dispatched_by_turn = {}
+    seq_turn = {}  # (agent, seq) -> round_no, for late attribution
+    for rec in prior:
+        key = (rec.get("round_no"), rec.get("agent"))
+        if rec.get("status") in ("replied", "skipped", "timeout"):
+            final_by_turn[key] = rec
+        elif rec.get("status") == "dispatched":
+            dispatched_by_turn[key] = rec
+        if rec.get("seq") is not None:
+            seq_turn[(rec.get("agent"), rec["seq"])] = rec.get("round_no")
+
+    # Baseline: replies already in the outbox before this run are not
+    # ours -- except replies answering a dispatched-but-unfinished
+    # delivery of this round_key, which a resumed run must still see.
+    resume_seqs = {
+        (rec["agent"], rec["seq"])
+        for key, rec in dispatched_by_turn.items()
+        if key not in final_by_turn and rec.get("seq") is not None
+    }
+    processed: dict[str, set] = {}
+    for agent in GROUP_RING:
+        processed[agent] = {
+            i["id"]
+            for i in collect_new(agent, 0)
+            if (agent, _seq_of(i.get("in_reply_to"))) not in resume_seqs
+        }
+
+    def log_late(agent: str, item: dict, during_round_no: int) -> None:
+        late_seq = _seq_of(item.get("in_reply_to"))
+        rec = {
+            "round_key": round_key,
+            "round_no": seq_turn.get((agent, late_seq)),
+            "agent": agent,
+            "host": host,
+            "order": order,
+            "status": "late",
+            "seq": late_seq,
+            "in_reply_to": item.get("in_reply_to"),
+            "reply_id": item["id"],
+            "reply_at": item.get("mtime"),
+            "text": item["text"],
+            "detected_during_round_no": during_round_no,
+            "detected_at": time.time(),
+        }
+        append_jsonl(log_path, rec)
+        if on_reply:
+            on_reply(rec)
+
+    def collect(agent: str, seq, wait_s: float, round_no: int):
+        if collect_fn is not None:
+            return collect_fn(agent, seq, wait_s)
+        return wait_reply(
+            agent,
+            processed[agent],
+            wait_s,
+            expect_seq=seq,
+            on_late=lambda item: log_late(agent, item, round_no),
         )
-        baseline_holder[agent] = {i["id"] for i in collect_new(agent, 0)}
-        delivered_at = time.time()
-        seq = drop_fn(agent, prompt)
-        reply = collect_fn(agent, seq, wait_s)
+
+    def take_turn(agent: str, round_no: int, wait_s: float) -> dict:
+        key = (round_no, agent)
+        if key in final_by_turn:
+            entry = dict(final_by_turn[key])
+            entries.append(entry)
+            return entry
+        if key in dispatched_by_turn:
+            # Interrupted earlier: resume waiting on the same delivery,
+            # never send a second copy.
+            prev = dispatched_by_turn[key]
+            prompt, seq = prev["prompt"], prev["seq"]
+            delivered_at = prev.get("delivered_at")
+        else:
+            prompt = build_turn_prompt(
+                agent, host, topic, entries, round_no, previous_round
+            )
+            delivered_at = time.time()
+            seq = drop_fn(agent, prompt)
+            seq_turn[(agent, seq)] = round_no
+            append_jsonl(
+                log_path,
+                {
+                    "round_key": round_key,
+                    "round_no": round_no,
+                    "agent": agent,
+                    "host": host,
+                    "order": order,
+                    "prompt": prompt,
+                    "seq": seq,
+                    "delivered_at": delivered_at,
+                    "status": "dispatched",
+                },
+            )
+        reply = collect(agent, seq, wait_s, round_no)
+        if reply:
+            processed[agent].add(reply["id"])
         entry = {
             "round_key": round_key,
             "round_no": round_no,
@@ -689,23 +843,27 @@ def run_sequential_round(
         take_turn(agent, 2, round2_wait_s)
 
     transcript_text = f"话题（{zh(host)}主持）：{topic}\n" + _transcript_block(entries)
-    append_jsonl(
-        history_path,
-        {
-            "round_key": round_key,
-            "host": host,
-            "topic": topic,
-            "order": order,
-            "finished_at": time.time(),
-            "transcript_text": transcript_text,
-            "entries": [
-                {k: e[k] for k in ("round_no", "agent", "status", "text", "reply_id")}
-                for e in entries
-            ],
-        },
+    already = any(
+        rec.get("round_key") == round_key
+        for rec in _load_log_records(history_path, round_key)
     )
+    if not already:
+        append_jsonl(
+            history_path,
+            {
+                "round_key": round_key,
+                "host": host,
+                "topic": topic,
+                "order": order,
+                "finished_at": time.time(),
+                "transcript_text": transcript_text,
+                "entries": [
+                    {k: e[k] for k in ("round_no", "agent", "status", "text", "reply_id")}
+                    for e in entries
+                ],
+            },
+        )
     return {"order": order, "entries": entries, "transcript_text": transcript_text}
-
 
 def _cmd(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):

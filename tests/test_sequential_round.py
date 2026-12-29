@@ -97,10 +97,16 @@ def test_sequential_round_verbatim_visibility_and_skip(mailboxes, tmp_path):
     statuses = {(e["agent"], e["round_no"]): e["status"] for e in result["entries"]}
     assert statuses[("baijingjing", 2)] == "skipped"
     assert all(s == "replied" for (a, r), s in statuses.items() if r == 1)
-    # delivery log: 8 records with prompt, seq, reply id, timestamps
+    # delivery log: a dispatched record at delivery time plus a final
+    # record per turn (8 + 8), each with prompt/seq/timestamps
     records = [json.loads(l) for l in (tmp_path / "log.jsonl").read_text().splitlines()]
-    assert len(records) == 8
-    for rec in records:
+    assert len(records) == 16
+    dispatched = [r for r in records if r["status"] == "dispatched"]
+    finals = [r for r in records if r["status"] != "dispatched"]
+    assert len(dispatched) == 8 and len(finals) == 8
+    for rec in dispatched:
+        assert rec["prompt"] and rec["seq"] and rec["delivered_at"]
+    for rec in finals:
         assert rec["prompt"] and rec["seq"] and rec["reply_id"]
         assert rec["delivered_at"] and rec["reply_at"]
     # history sync: next round can load this round's full transcript
@@ -178,3 +184,122 @@ def test_real_mailbox_roundtrip(mailboxes, tmp_path):
         e["status"] == "skipped"
         for e in result["entries"] if e["round_no"] == 2
     )
+
+
+def test_late_round1_reply_not_counted_as_round2(mailboxes, tmp_path):
+    """A round-1 reply arriving during round 2 (in_reply_to points at
+    the round-1 seq) must be logged late, never counted as the
+    voluntary round-2 speech and never forwarded to others."""
+    target = "zhizunbao"
+    stop = threading.Event()
+
+    def responder(agent):
+        inbox = Path(gc.AGENTS[agent]["mailbox"]) / "chat_inbox"
+        outbox = Path(gc.AGENTS[agent]["mailbox"]) / "chat_outbox"
+        seen, seqs = set(), []
+        while not stop.is_set():
+            for f in sorted(inbox.glob("[0-9]*.json")):
+                if f.name in seen:
+                    continue
+                seen.add(f.name)
+                payload = json.loads(f.read_text(encoding="utf-8"))
+                seqs.append(payload["seq"])
+                if agent == target and len(seqs) == 1:
+                    continue  # round 1: stay silent past the timeout
+                if agent == target and len(seqs) == 2:
+                    # late round-1 reply lands first, then the real one
+                    (outbox / "late-r1.json").write_text(json.dumps(
+                        {"text": "迟到的第一轮发言", "in_reply_to": f"chat-{seqs[0]}"},
+                        ensure_ascii=False), encoding="utf-8")
+                    time.sleep(0.3)
+                    (outbox / "real-r2.json").write_text(json.dumps(
+                        {"text": "第二轮真回复", "in_reply_to": f"chat-{seqs[1]}"},
+                        ensure_ascii=False), encoding="utf-8")
+                    continue
+                text = "跳过" if "第二轮" in payload["text"] else REPLIES[agent]
+                (outbox / f"reply-{agent}-{payload['seq']}.json").write_text(
+                    json.dumps({"text": text,
+                                "in_reply_to": f"chat-{payload['seq']}"},
+                               ensure_ascii=False), encoding="utf-8")
+            time.sleep(0.05)
+
+    threads = [threading.Thread(target=responder, args=(a,), daemon=True)
+               for a in gc.GROUP_RING]
+    for t in threads:
+        t.start()
+    try:
+        result = gc.run_sequential_round(
+            host="tangsanzang", topic="迟到测试", round_key="2026-12-28-晚",
+            log_path=tmp_path / "log.jsonl",
+            history_path=tmp_path / "history.jsonl",
+            round1_wait_s=1.5, round2_wait_s=5,
+        )
+    finally:
+        stop.set()
+    by = {(e["agent"], e["round_no"]): e for e in result["entries"]}
+    assert by[(target, 1)]["status"] == "timeout"
+    assert by[(target, 2)]["status"] == "replied"
+    assert by[(target, 2)]["text"] == "第二轮真回复"
+    assert "迟到的第一轮发言" not in result["transcript_text"]
+    for e in result["entries"]:
+        assert "迟到的第一轮发言" not in e["prompt"]
+    records = [json.loads(l) for l in (tmp_path / "log.jsonl").read_text().splitlines()]
+    late = [r for r in records if r["status"] == "late"]
+    assert len(late) == 1
+    assert late[0]["agent"] == target and late[0]["round_no"] == 1
+    assert late[0]["detected_during_round_no"] == 2
+    assert late[0]["text"] == "迟到的第一轮发言"
+
+
+def test_same_round_key_rerun_no_redelivery(mailboxes, tmp_path):
+    drops = []
+
+    def drop(agent, text):
+        drops.append(agent)
+        return len(drops)
+
+    def collect(agent, seq, wait_s):
+        return {"id": f"{agent}-{seq}", "text": REPLIES[agent], "mtime": time.time()}
+
+    kw = dict(host="qingxia", topic="t", round_key="2026-12-28-晚",
+              drop_fn=drop, collect_fn=collect,
+              log_path=tmp_path / "log.jsonl",
+              history_path=tmp_path / "history.jsonl")
+    first = gc.run_sequential_round(**kw)
+    assert len(drops) == 8
+    second = gc.run_sequential_round(**kw)
+    assert len(drops) == 8  # nothing re-delivered
+    assert [e["text"] for e in second["entries"]] == \
+        [e["text"] for e in first["entries"]]
+    hist = (tmp_path / "history.jsonl").read_text().strip().splitlines()
+    assert len(hist) == 1  # history not duplicated either
+
+
+def test_interrupt_leaves_dispatched_and_resume_no_redrop(mailboxes, tmp_path):
+    drops = []
+
+    def drop(agent, text):
+        drops.append((agent, text))
+        return len(drops)
+
+    def boom(agent, seq, wait_s):
+        raise KeyboardInterrupt
+
+    kw = dict(host="qingxia", topic="t", round_key="2026-12-28-晚",
+              drop_fn=drop, log_path=tmp_path / "log.jsonl",
+              history_path=tmp_path / "history.jsonl")
+    with pytest.raises(KeyboardInterrupt):
+        gc.run_sequential_round(collect_fn=boom, **kw)
+    records = [json.loads(l) for l in (tmp_path / "log.jsonl").read_text().splitlines()]
+    assert len(records) == 1 and records[0]["status"] == "dispatched"
+    assert records[0]["prompt"] and records[0]["seq"]
+    first_agent = drops[0][0]
+
+    def collect(agent, seq, wait_s):
+        return {"id": f"{agent}-{seq}", "text": REPLIES[agent], "mtime": time.time()}
+
+    result = gc.run_sequential_round(collect_fn=collect, **kw)
+    # the interrupted turn resumed on its original seq: 7 new drops only
+    assert len(drops) == 8
+    assert [a for a, _ in drops].count(first_agent) == 2  # r1 once + r2 once
+    assert all(e["status"] == "replied" for e in result["entries"])

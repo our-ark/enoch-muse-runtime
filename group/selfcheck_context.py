@@ -49,7 +49,12 @@ Sources (all read-only; missing sources are reported, never fatal)
    timestamps, so recency is file mtime.
 3. Recent group chat: ``$MUSE_GROUP_HOME/room.md`` -- last 3 dated
    rounds at or before --as-of, with the topic, the agent's own reply,
-   and any reply that mentions the agent by name.
+   and any reply that mentions the agent by name; plus the latest
+   complete round transcript from ``hidden_files/group-history.jsonl``
+   (written by the sequential round driver, protocol section 8), so
+   self-checks and dreams see everyone's full words -- including
+   round 2 -- not only own/mentioning snippets. The dream trigger
+   reuses this same bundle.
 4. Recent private exchanges: ``$MUSE_GROUP_HOME/private.json``
    (``transcripts`` list of {t, from, to, text, session_id}) -- last 3
    sessions involving the agent at or before --as-of.
@@ -332,6 +337,36 @@ def read_room(ghome: Path, agent_cn: str, as_of: datetime) -> list[dict]:
     return list(reversed(out))
 
 
+def read_group_history(ghome: Path, as_of: datetime, limit: int = 1) -> list[dict]:
+    """Latest complete group-round transcripts from the sequential
+    driver's history jsonl (protocol section 8 cross-round sync)."""
+    path = ghome / "hidden_files" / "group-history.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in reversed(lines):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not rec.get("transcript_text"):
+            continue
+        finished = rec.get("finished_at")
+        if isinstance(finished, (int, float)):
+            ts = datetime.fromtimestamp(finished, tz=timezone.utc).astimezone(LA)
+            if ts > as_of:
+                continue
+        else:
+            ts = None
+        out.append({"ts": ts, "round_key": rec.get("round_key"),
+                    "transcript_text": rec["transcript_text"]})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def read_private(ghome: Path, agent: str, as_of: datetime) -> list[dict]:
     path = ghome / "private.json"
     if not path.exists():
@@ -583,6 +618,10 @@ def build_bundle(agent: str, as_of: datetime, mailbox_override: str | None) -> s
             s3.append(f"  我说的：{snippet(sec['own'], 160)}")
         for name, txt in sec.get("mentions", []):
             s3.append(f"  {name}提到我：{snippet(txt, 160)}")
+    for hist in read_group_history(ghome, as_of):
+        when = hist["ts"].strftime("%m-%d %H:%M") if hist["ts"] else "?"
+        s3.append(f"最近一轮群聊完整记录（{when}，{hist.get('round_key') or ''}，含第二轮）：")
+        s3.append(hist["transcript_text"])
     s3.append("")
 
     # 4. private exchanges

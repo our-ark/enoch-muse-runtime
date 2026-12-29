@@ -92,10 +92,27 @@
   追加写入群聊历史文件；下一轮每位发言者的 prompt 带上上一轮完整记录，
   使其进入各 agent 自己的通道历史，之后能读取、延续未完成的话题。
   同步只投递记录，不改写任何 agent 的记忆内容。首轮无历史文件时，
-  以上一轮归档记录（room transcript 最后一节）为种子。
-- **投递日志**：每次实际投递追加一条 JSONL 记录：round_key、轮次、发言者、
-  发言顺序、prompt 全文、投递 seq、回复关联 id、投递与回复时间戳、状态
-  （replied / skipped / timeout）。事后可据此验证协议确实执行。
+  以上一轮归档记录（room transcript 最后一节）为种子。自检与做梦的
+  context bundle（`group/selfcheck_context.py`，做梦复用同一 bundle）
+  除 room.md 最近 3 轮的片段外，还须带上历史文件里最近一轮的完整
+  transcript（含第二轮、所有人的原话），否则自检/做梦读不到新记录；
+  调度层每轮仍把完整记录（含第二轮）追加进 room.md 归档。
+- **回复关联（防迟到串轮）**：收集回复必须核对关联，不得只看「有没有新
+  回复文件」。daemon 给每条 chat 回复打 `in_reply_to: chat-<seq>`，驱动只
+  接受与本次投递 seq 对应的回复。迟到回复（例如第一轮超时后、第二轮
+  邀请已发出时才到的第一轮回复）记为 `late`（日志标明它实际回的是哪一
+  轮、哪一条 seq、在哪一轮被发现），不得计入当前轮次、不得转发给其他
+  人；当前轮次继续等真正的回复或超时。否则迟到回复会被误认作第二轮
+  自愿发言，污染自愿互动的判断。
+- **幂等（防重试重复投递）**：`round_key` 是幂等键。驱动开始前先查投递
+  日志：已有最终记录的 (round_key, 轮次, 发言者) 直接复用、不再投递；
+  只有 `dispatched` 记录的（等回复时中断）续等原 seq 的回复，不重发。
+  同一 round_key 重跑绝不整轮重发；历史文件同一 round_key 只追加一次。
+- **投递日志**：投递成功后**立即**追加一条 `dispatched` 记录（round_key、
+  轮次、发言者、发言顺序、prompt 全文、投递 seq、投递时间戳），等回复
+  期间脚本中断也不会留下「已投递、无记录」的空档；收到回复 / 跳过 /
+  超时 / 迟到后，再追加最终状态记录（replied / skipped / timeout / late，
+  含回复关联 id 与回复时间戳）。事后可据此验证协议确实执行。
 - **参考实现**：`group/group_ctl.py` 的 `run_sequential_round`
   （CLI：`sequential-round --host H --topic-file F --round-key K`），
   投递走 `deliver_chat_msg.sh`（flock＋cursor 感知序号分配）；

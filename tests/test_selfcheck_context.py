@@ -232,3 +232,20 @@ def test_mailbox_override_beats_default_map(tmp_path, monkeypatch):
     (box / "chat_inbox").mkdir(parents=True)
     out = sc.build_bundle("qingxia", sc.parse_as_of(AS_OF), str(box))
     assert "自检历史 bundle：青霞" in out
+
+
+def test_bundle_includes_full_group_history_transcript(env):
+    """Protocol section 8: self-check/dream bundle must carry the
+    latest complete round (everyone's full words incl. round 2) from
+    group-history.jsonl, not only room.md own/mention snippets."""
+    hist = env["ghome"] / "hidden_files" / "group-history.jsonl"
+    hist.write_text(json.dumps({
+        "round_key": "2026-11-15-晚",
+        "finished_at": 1794787800.0,  # 2026-11-15 evening LA
+        "transcript_text": "话题（至尊宝主持）：赢了却空了？\n"
+                           "白晶晶：我没提到任何人的一句完整的话。\n"
+                           "唐三藏：（第二轮选择不发言）",
+    }, ensure_ascii=False) + "\n", encoding="utf-8")
+    out = sc.build_bundle("qingxia", sc.parse_as_of(AS_OF), None)
+    assert "最近一轮群聊完整记录" in out
+    assert "我没提到任何人的一句完整的话" in out
