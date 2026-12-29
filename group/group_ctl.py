@@ -53,33 +53,37 @@ TTL_S = 15 * 60
 AGENTS = {
     "qingxia": {
         "mailbox": os.environ.get(
-            "MUSE_GROUP_QINGXIA_MAILBOX", "/home/hatch/workspace/muse-enoch/mailbox"
+            "MUSE_GROUP_QINGXIA_MAILBOX", "/home/hatch/workspace/muse-enoch-agent/mailbox"
         ),
         "name": "Qingxia",
+        "zh": "青霞",
         "chat_label": "⚔️ **Qingxia**",
     },
     "zhizunbao": {
         "mailbox": os.environ.get(
             "MUSE_GROUP_ZHIZUNBAO_MAILBOX",
-            "/home/hatch/workspace/muse-zhizunbao/mailbox",
+            "/home/hatch/workspace/muse-zhizunbao-agent/mailbox",
         ),
         "name": "Zhizunbao",
+        "zh": "至尊宝",
         "chat_label": "🐵 **Zhizunbao**",
     },
     "baijingjing": {
         "mailbox": os.environ.get(
             "MUSE_GROUP_BAIJINGJING_MAILBOX",
-            "/home/hatch/workspace/muse-baijingjing/mailbox",
+            "/home/hatch/workspace/muse-baijingjing-agent/mailbox",
         ),
         "name": "白晶晶",
+        "zh": "白晶晶",
         "chat_label": "💀 **白晶晶**",
     },
     "tangsanzang": {
         "mailbox": os.environ.get(
             "MUSE_GROUP_TANGSANZANG_MAILBOX",
-            "/home/hatch/workspace/muse-tangsanzang/mailbox",
+            "/home/hatch/workspace/muse-tangsanzang-agent/mailbox",
         ),
         "name": "唐三藏",
+        "zh": "唐三藏",
         "chat_label": "📿 **唐三藏**",
     },
 }
@@ -452,6 +456,257 @@ def next_host() -> str:
     return nxt
 
 
+
+# ---------------------------------------------------------------------------
+# Sequential group round (protocol section 8): visible transcript, voluntary
+# second round, rotating speaking order, delivery log, cross-round history
+# ---------------------------------------------------------------------------
+
+DELIVERY_LOG = GROUP_HOME / "hidden_files" / "group-delivery-log.jsonl"
+HISTORY_JSONL = GROUP_HOME / "hidden_files" / "group-history.jsonl"
+SKIP_WORDS = {"跳过", "skip", "不说了", "没什么想说的", "保持沉默"}
+
+
+def zh(agent: str) -> str:
+    return AGENTS[agent].get("zh", AGENTS[agent]["name"])
+
+
+def speaking_order(host: str, round_key: str = "") -> list[str]:
+    """Non-hosts in ring order rotated by round date, host last.
+
+    Rotation is deterministic from the round_key date (YYYY-MM-DD-...) so
+    it is reproducible and auditable in the delivery log; over consecutive
+    days each non-host takes turns speaking first (least context) and
+    third (most context). The host always closes the round.
+    """
+    others = [a for a in GROUP_RING if a != host]
+    rot = 0
+    date_part = (round_key or "")[:10]
+    try:
+        y, m, d = (int(x) for x in date_part.split("-"))
+        import datetime
+
+        rot = datetime.date(y, m, d).toordinal() % len(others)
+    except (ValueError, AttributeError):
+        rot = sum((round_key or "").encode()) % len(others)
+    return others[rot:] + others[:rot] + [host]
+
+
+def _transcript_block(entries: list[dict]) -> str:
+    lines = []
+    for e in entries:
+        if e.get("status") == "replied":
+            lines.append(f"{zh(e['agent'])}：{e['text']}")
+        elif e.get("status") == "skipped":
+            lines.append(f"{zh(e['agent'])}：（第二轮选择不发言）")
+        else:
+            lines.append(f"{zh(e['agent'])}：本轮未回复")
+    return "\n".join(lines)
+
+
+def build_turn_prompt(
+    agent: str,
+    host: str,
+    topic: str,
+    transcript: list[dict],
+    round_no: int = 1,
+    previous_round: str = "",
+) -> str:
+    """Prompt for one speaker. Carries the topic verbatim, every prior
+    speaker's verbatim text, and (when available) the previous round's
+    full transcript, so the round is visible in the agent's own channel
+    history afterwards. Round 2 is voluntary: skipping is legitimate."""
+    parts = [f"{zh(agent)}，{zh(host)}今天出的话题是——{topic}。"]
+    if previous_round:
+        parts.append(
+            "上一轮群聊大家是这么聊的（供你参考，想接上次的话题也可以）：\n"
+            + previous_round
+        )
+    if round_no == 1:
+        if transcript:
+            parts.append(
+                "前面的人已经说了：\n" + _transcript_block(transcript)
+                + "\n轮到你了，你可以回应话题，也可以回应前面的人，"
+                "同意、不同意、追问都可以。"
+            )
+        elif agent == host:
+            parts.append("另外三个人都说完了。最后轮到你，你回应一下大家吧，不用再复述话题。")
+        else:
+            parts.append("你先说说你的想法。")
+        if agent == host and transcript:
+            parts[-1] = (
+                "另外三个人都说完了：\n" + _transcript_block(transcript)
+                + "\n最后轮到你，你回应一下大家吧，不用再复述话题。"
+            )
+    else:
+        parts.append(
+            "第一轮大家都说完了，完整记录是：\n" + _transcript_block(transcript)
+        )
+        parts.append(
+            "现在是自愿的第二轮：如果你有想补充、回应或追问的，就接着说；"
+            "没有的话直接回复「跳过」就行，保持沉默完全可以，不用勉强。"
+        )
+    parts.append("直接说答案，不用回复收到或做状态报备。")
+    return "\n".join(parts)
+
+
+def is_skip(text: str) -> bool:
+    t = (text or "").strip().strip("。．.!！~～ ")
+    return t.lower() in SKIP_WORDS
+
+
+def append_jsonl(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def load_previous_round(history_path: Path = HISTORY_JSONL) -> str:
+    """Full transcript text of the most recent completed round, or ''."""
+    try:
+        lines = history_path.read_text(encoding="utf-8").strip().splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if rec.get("transcript_text"):
+            return rec["transcript_text"]
+    return ""
+
+
+def last_room_section(room_md: Path = ROOM_MD, cap: int = 4000) -> str:
+    """Seed cross-round history from the archive's last dated section when
+    no history jsonl exists yet (first run after this protocol landed)."""
+    try:
+        text = room_md.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    idx = text.rfind("\n## ")
+    section = text[idx:].strip() if idx >= 0 else text.strip()
+    return section[-cap:]
+
+
+def drop_via_script(agent: str, text: str) -> int:
+    """Deliver through deliver_chat_msg.sh (flock + cursor-aware seq
+    allocation). The Python drop_chat_message ignores the persisted
+    cursor, which can reuse seq numbers the daemon will never re-read."""
+    import subprocess
+
+    root = str(Path(AGENTS[agent]["mailbox"]).parent)
+    script = Path(__file__).resolve().parent / "deliver_chat_msg.sh"
+    if not script.exists():
+        script = GROUP_HOME / "bin" / "deliver_chat_msg.sh"
+    r = subprocess.run(
+        [str(script), root, text], capture_output=True, text=True, timeout=30
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"deliver to {agent} failed: {r.stderr.strip()[:200]}")
+    return int(r.stdout.strip().splitlines()[-1])
+
+
+def wait_reply(agent: str, baseline_ids: set, timeout_s: float, poll_s: float = 5.0):
+    """Poll the agent's chat_outbox for a reply not in baseline_ids."""
+    deadline = time.time() + timeout_s
+    while True:
+        for item in collect_new(agent, 0):
+            if item["id"] not in baseline_ids:
+                return item
+        if time.time() >= deadline:
+            return None
+        time.sleep(min(poll_s, max(0.0, deadline - time.time())))
+
+
+def run_sequential_round(
+    host: str,
+    topic: str,
+    round_key: str,
+    drop_fn=None,
+    collect_fn=None,
+    log_path: Path = DELIVERY_LOG,
+    history_path: Path = HISTORY_JSONL,
+    previous_round: str = "",
+    round1_wait_s: float = 180,
+    round2_wait_s: float = 120,
+    on_reply=None,
+) -> dict:
+    """Run one full group round: sequential round 1 (host last) plus a
+    voluntary sequential round 2. Every delivery is logged (full prompt,
+    seq, reply id, timestamps) to log_path; the completed round's full
+    transcript is appended to history_path for cross-round sync.
+
+    drop_fn(agent, text) -> seq; collect_fn(agent, seq, wait_s) ->
+    {"id":..., "text":...} or None. Both injectable for offline tests.
+    on_reply(entry) is called as each reply lands (chat-replies.log /
+    .delivered bookkeeping in production).
+    """
+    drop_fn = drop_fn or drop_via_script
+    baseline_holder: dict = {}
+    if collect_fn is None:
+        def collect_fn(agent, seq, wait_s):
+            return wait_reply(agent, baseline_holder.get(agent, set()), wait_s)
+
+    order = speaking_order(host, round_key)
+    entries: list[dict] = []
+
+    def take_turn(agent: str, round_no: int, wait_s: float) -> dict:
+        prompt = build_turn_prompt(
+            agent, host, topic, entries, round_no, previous_round
+        )
+        baseline_holder[agent] = {i["id"] for i in collect_new(agent, 0)}
+        delivered_at = time.time()
+        seq = drop_fn(agent, prompt)
+        reply = collect_fn(agent, seq, wait_s)
+        entry = {
+            "round_key": round_key,
+            "round_no": round_no,
+            "agent": agent,
+            "host": host,
+            "order": order,
+            "prompt": prompt,
+            "seq": seq,
+            "delivered_at": delivered_at,
+            "reply_id": reply["id"] if reply else None,
+            "reply_at": reply.get("mtime") if reply else None,
+            "text": reply["text"] if reply else None,
+            "status": "timeout",
+        }
+        if reply:
+            entry["status"] = (
+                "skipped" if round_no == 2 and is_skip(reply["text"]) else "replied"
+            )
+        entries.append(entry)
+        append_jsonl(log_path, entry)
+        if on_reply and reply:
+            on_reply(entry)
+        return entry
+
+    for agent in order:
+        take_turn(agent, 1, round1_wait_s)
+    for agent in order:
+        take_turn(agent, 2, round2_wait_s)
+
+    transcript_text = f"话题（{zh(host)}主持）：{topic}\n" + _transcript_block(entries)
+    append_jsonl(
+        history_path,
+        {
+            "round_key": round_key,
+            "host": host,
+            "topic": topic,
+            "order": order,
+            "finished_at": time.time(),
+            "transcript_text": transcript_text,
+            "entries": [
+                {k: e[k] for k in ("round_no", "agent", "status", "text", "reply_id")}
+                for e in entries
+            ],
+        },
+    )
+    return {"order": order, "entries": entries, "transcript_text": transcript_text}
+
+
 def _cmd(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(
@@ -459,7 +714,8 @@ def _cmd(argv: list[str]) -> int:
             "drop --agent A --text T | collect --agent A --since TS | "
             "mark --agent A --id ID --exchange EID | say --speaker S --kind K --exchange EID --text T | end | "
             "hold [--ttl N] [--note T] | say-private --from A --to B --session S --text T | "
-            "credits --date D --agent A | use-credit --date D --agent A | next-host"
+            "credits --date D --agent A | use-credit --date D --agent A | next-host | "
+            "sequential-round --host H --topic T --round-key K [--log P --history P]"
         )
         return 0
     cmd = argv[0]
@@ -514,6 +770,47 @@ def _cmd(argv: list[str]) -> int:
         return 0
     if cmd == "next-host":
         print(next_host())
+        return 0
+    if cmd == "sequential-round":
+        # Production driver for protocol section 8. Prints one JSON object:
+        # order, entries (verbatim), transcript_text.
+        log_path = Path(args.get("log") or DELIVERY_LOG)
+        history_path = Path(args.get("history") or HISTORY_JSONL)
+        previous = load_previous_round(history_path) or last_room_section()
+        replies_log = args.get("replies-log") or str(
+            GROUP_HOME / "hidden_files" / "chat-replies.log"
+        )
+
+        def on_reply(entry):
+            # Persist verbatim before marking delivered (protocol section 7).
+            line = "[{}] {} {}: {}\n".format(
+                time.strftime("%Y-%m-%d %H:%M:%S"),
+                zh(entry["agent"]),
+                entry["reply_id"],
+                entry["text"].replace("\n", " "),
+            )
+            Path(replies_log).parent.mkdir(parents=True, exist_ok=True)
+            with Path(replies_log).open("a", encoding="utf-8") as f:
+                f.write(line)
+            mark_delivered(entry["agent"], entry["reply_id"], args["round-key"])
+
+        topic = (
+            Path(args["topic-file"]).read_text(encoding="utf-8").strip()
+            if args.get("topic-file")
+            else args["topic"]
+        )
+        result = run_sequential_round(
+            host=args["host"],
+            topic=topic,
+            round_key=args["round-key"],
+            log_path=log_path,
+            history_path=history_path,
+            previous_round=previous,
+            round1_wait_s=float(args.get("round1-wait-s", 180)),
+            round2_wait_s=float(args.get("round2-wait-s", 120)),
+            on_reply=on_reply,
+        )
+        print(json.dumps(result, ensure_ascii=False))
         return 0
     print(f"unknown command: {cmd}", file=sys.stderr)
     return 2
