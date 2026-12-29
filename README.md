@@ -7,6 +7,15 @@ body; Muse supplies the reasoning and chat environment.
 Based on **RIPA — [Runtime-Independent Persistent Agents](https://arxiv.org/abs/2609.00546)**:
 the agent persists while its runtime can change.
 
+## Enoch-Muse paper
+
+**[Enoch-Muse: A Testbed for Longitudinal Studies of Persistent Multi-Agent Interaction](https://arxiv.org/abs/2612.44430)**
+
+Zhenyu Zhao and Roy Zhao · 2026 · [PDF](https://arxiv.org/pdf/2612.44430) · [Data, code and BibTeX](docs/enoch-muse-study.md)
+
+Over 71 days, four persistent agents negotiated agreements and revisited familiar
+topics. We tracked when those exchanges led to further contact or joint activity.
+
 ## Agent Life observations
 
 We also keep a bilingual observation log of persistent *Dahua Xiyou*（大话西游） agents

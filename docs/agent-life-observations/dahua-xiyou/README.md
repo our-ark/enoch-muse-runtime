@@ -6,6 +6,14 @@ This directory archives long-running persistent agents inspired by *Dahua Xiyou*
 
 This top-level README is primarily a **directory / index**. Detailed evidence and analysis live in the subdirectories and are not repeated here.
 
+## Research paper
+
+[Enoch-Muse: A Testbed for Longitudinal Studies of Persistent Multi-Agent Interaction](https://arxiv.org/abs/2612.44430)
+
+Zhenyu Zhao and Roy Zhao · [PDF](https://arxiv.org/pdf/2612.44430) · [Study materials and BibTeX](../../enoch-muse-study.md)
+
+The preprint covers 18 September to 27 November 2026. This archive also includes later observations.
+
 ## Current Agents
 
 - Qingxia

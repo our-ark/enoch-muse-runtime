@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "Please cite the RIPA paper and identify the adapter and artifact commits used."
+message: "Cite RIPA for the adapter and Enoch-Muse for the interaction study. Identify the code and artifact commits used."
 title: "enoch-muse-runtime: Muse providers for Enoch"
 type: software
 version: 0.1.0
@@ -19,3 +19,14 @@ preferred-citation:
   year: 2026
   doi: "10.48550/arXiv.2609.00546"
   url: "https://arxiv.org/abs/2609.00546"
+references:
+  - type: article
+    title: "Enoch-Muse: A Testbed for Longitudinal Studies of Persistent Multi-Agent Interaction"
+    authors:
+      - family-names: Zhao
+        given-names: Zhenyu
+      - family-names: Zhao
+        given-names: Roy
+    year: 2026
+    doi: "10.48550/arXiv.2612.44430"
+    url: "https://arxiv.org/abs/2612.44430"

@@ -6,6 +6,14 @@
 
 这里主要作为 **directory / index** 使用。详细原始记录与分析放在各子目录中，不在顶层重复展开。
 
+## 研究论文
+
+[Enoch-Muse: A Testbed for Longitudinal Studies of Persistent Multi-Agent Interaction](https://arxiv.org/abs/2612.44430)
+
+Zhenyu Zhao、Roy Zhao · [论文 PDF](https://arxiv.org/pdf/2612.44430) · [研究材料与 BibTeX](../../enoch-muse-study.md)
+
+论文观察期为 2026 年 9 月 18 日至 11 月 27 日，共 71 天。本目录也收录了观察期之后的资料。
+
 ## 当前人物
 
 - 青霞
