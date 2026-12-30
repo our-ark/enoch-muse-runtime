@@ -53,3 +53,4 @@ Daily excerpts of the Dahua Xiyou group chats and private chats, exported by Zix
 - [2026-11-30](2026-11-30/r001/) — latest revision: r001
 - 2026-12-01 to 2026-12-27: all four agents shut down, no activity; skipped by the observer's decision (no empty packages)
 - [2026-12-28](2026-12-28/r001/) — latest revision: r001
+- [2026-12-29](2026-12-29/r001/) — latest revision: r001

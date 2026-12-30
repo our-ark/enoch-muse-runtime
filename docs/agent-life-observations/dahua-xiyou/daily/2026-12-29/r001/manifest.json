@@ -1,0 +1,40 @@
+{
+  "content_sha256": "1fa4c74b000960d06cfb016b6057afb863d294331267fa56fff1f48f21024de2",
+  "exported_at_utc": "2026-12-30T10:12:53.230195+00:00",
+  "files": {
+    "conversations.zh-CN.md": "623a9858ac78f5b6e0096eb6bf55ca04efd9deaf7fe005d114166c4a4dee10b1",
+    "records.json": "1fa4c74b000960d06cfb016b6057afb863d294331267fa56fff1f48f21024de2"
+  },
+  "observation_date": "2026-12-29",
+  "revision": "r001",
+  "schema_version": 1,
+  "scope": "Selected records only; hashes establish copy consistency, not deployment authenticity or complete coverage.",
+  "sources": {
+    "group": {
+      "bytes": 10789,
+      "coverage": "not_attested",
+      "snapshot_sha256": "5c027c5f140f4618d3ebafcc5b01c9f53c9974d3ce6d02d55c7b7dbc3298a840",
+      "status": "available"
+    },
+    "host_private": {
+      "bytes": 2737,
+      "coverage": "not_attested",
+      "snapshot_sha256": "05dbb0d7c88942673c2d1b18df806dd6780346925f43bc6cb945d32d6cbaf405",
+      "status": "available"
+    },
+    "operations": {
+      "bytes": 15668,
+      "coverage": "not_attested",
+      "snapshot_sha256": "f078f9a95dedd50d088e78eaa40d28d239d7e406f283e4f355bd34bbbe930e3e",
+      "status": "available"
+    },
+    "peer_private": {
+      "bytes": 46970,
+      "coverage": "not_attested",
+      "snapshot_sha256": "3c57d994ea416889884af916a1171de5d0e2770e4458ed9679a726acc68bdcea",
+      "status": "available"
+    }
+  },
+  "supersedes": null,
+  "timezone": "America/Los_Angeles"
+}
