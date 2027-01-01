@@ -569,6 +569,88 @@ def append_jsonl(path: Path, record: dict) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _room_label(agent: str) -> str:
+    emoji = AGENTS[agent].get("chat_label", "").split(" ")[0]
+    return f"{emoji} {zh(agent)}" if emoji else zh(agent)
+
+
+def format_room_section(host: str, topic: str, round_key: str,
+                        entries: list[dict], heading: str = "") -> str:
+    """One room.md chapter: heading, topic, round 1 verbatim, then the
+    voluntary round 2. Skips and timeouts are noted, never invented."""
+    if not heading:
+        date_part = (round_key or "")[:10]
+        label = (round_key or "")[11:] or "晚"
+        stamps = [e["delivered_at"] for e in entries if e.get("delivered_at")]
+        hhmm = time.strftime("%H:%M", time.localtime(min(stamps))) if stamps else "20:00"
+        heading = f"## {date_part} {hhmm} [群聊·{label}/主持：{zh(host)}]"
+    parts = [heading, "", f"话题：{topic}", ""]
+    for round_no in (1, 2):
+        if round_no == 2:
+            parts += ["第二轮（自愿）", ""]
+        for e in entries:
+            if e.get("round_no") != round_no:
+                continue
+            if e.get("status") == "replied":
+                parts += [f"{_room_label(e['agent'])}：{e['text']}", ""]
+            elif e.get("status") == "skipped":
+                parts += [f"{_room_label(e['agent'])}：（第二轮未发言）", ""]
+            else:
+                parts += [f"{_room_label(e['agent'])}：（本轮未回复）", ""]
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def append_room_section(room_md_path: Path, host: str, topic: str,
+                        round_key: str, entries: list[dict]) -> str:
+    """Append the round's chapter to room.md, idempotently.
+
+    The chapter is written by code, not by the scheduling worker: on
+    2026-12-31 the worker appended only the heading/topic skeleton and
+    all eight speeches were missing from room.md. If a chapter for this
+    round already exists and contains every replied text verbatim, do
+    nothing ("exists"); if it exists but is incomplete (skeleton),
+    replace that section in place, keeping its heading ("repaired");
+    otherwise append ("appended"). Other sections are untouched.
+    """
+    date_part = (round_key or "")[:10]
+    label = (round_key or "")[11:] or "晚"
+    try:
+        # newline="" keeps any CRLF in older sections byte-identical.
+        with room_md_path.open(encoding="utf-8", newline="") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    lines = text.split("\n")
+    starts = [i for i, l in enumerate(lines) if l.startswith("## ")]
+    for pos, start in enumerate(starts):
+        head = lines[start]
+        if not (head.startswith(f"## {date_part} ") and f"群聊·{label}" in head):
+            continue
+        end = starts[pos + 1] if pos + 1 < len(starts) else len(lines)
+        section = "\n".join(lines[start:end])
+        replied = [e["text"] for e in entries
+                   if e.get("status") == "replied" and e.get("text")]
+        if topic in section and all(t in section for t in replied):
+            return "exists"
+        new_section = format_room_section(host, topic, round_key, entries,
+                                          heading=head)
+        tail = lines[end:]
+        rebuilt = lines[:start] + new_section.rstrip("\n").split("\n") + [""]
+        if tail:
+            rebuilt += tail
+        room_md_path.parent.mkdir(parents=True, exist_ok=True)
+        with room_md_path.open("w", encoding="utf-8", newline="") as f:
+            f.write("\n".join(rebuilt))
+        return "repaired"
+    section = format_room_section(host, topic, round_key, entries)
+    room_md_path.parent.mkdir(parents=True, exist_ok=True)
+    with room_md_path.open("a", encoding="utf-8") as f:
+        if text and not text.endswith("\n"):
+            f.write("\n")
+        f.write("\n" + section)
+    return "appended"
+
+
 def load_previous_round(history_path: Path = HISTORY_JSONL) -> str:
     """Full transcript text of the most recent completed round, or ''."""
     try:
@@ -699,6 +781,7 @@ def run_sequential_round(
     round1_wait_s: float = 180,
     round2_wait_s: float = 120,
     on_reply=None,
+    room_md_path: Path | None = None,
 ) -> dict:
     """Run one full group round: sequential round 1 (host last) plus a
     voluntary sequential round 2. Every delivery is logged (full prompt,
@@ -882,7 +965,15 @@ def run_sequential_round(
                 ],
             },
         )
-    return {"order": order, "entries": entries, "transcript_text": transcript_text}
+    room_md_status = None
+    if room_md_path is not None:
+        # Code writes the room.md chapter (never the scheduling worker);
+        # idempotent, and repairs an incomplete skeleton section.
+        room_md_status = append_room_section(
+            room_md_path, host, topic, round_key, entries)
+    return {"order": order, "entries": entries,
+            "transcript_text": transcript_text,
+            "room_md": room_md_status}
 
 def _cmd(argv: list[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
@@ -986,6 +1077,7 @@ def _cmd(argv: list[str]) -> int:
             round1_wait_s=float(args.get("round1-wait-s", 180)),
             round2_wait_s=float(args.get("round2-wait-s", 120)),
             on_reply=on_reply,
+            room_md_path=Path(args.get("room-md") or ROOM_MD),
         )
         print(json.dumps(result, ensure_ascii=False))
         return 0

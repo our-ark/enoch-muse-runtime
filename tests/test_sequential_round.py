@@ -364,3 +364,55 @@ def test_unrelated_reply_untouched_not_late(mailboxes, tmp_path):
     assert all(e.get("text") != "无关任务的回复" for e in handled)
     outbox = Path(gc.AGENTS[target]["mailbox"]) / "chat_outbox"
     assert not list(outbox.glob("unrelated*.delivered*"))
+
+
+def _room_entries():
+    return [
+        {"round_no": 1, "agent": "zhizunbao", "status": "replied",
+         "text": "第一轮至尊宝原话。", "delivered_at": 1798776000},
+        {"round_no": 1, "agent": "baijingjing", "status": "timeout",
+         "text": None, "delivered_at": 1798776100},
+        {"round_no": 2, "agent": "zhizunbao", "status": "replied",
+         "text": "第二轮补充原话。", "delivered_at": 1798776200},
+        {"round_no": 2, "agent": "baijingjing", "status": "skipped",
+         "text": "跳过", "delivered_at": 1798776300},
+    ]
+
+
+def test_append_room_section_writes_full_chapter(tmp_path):
+    room = tmp_path / "room.md"
+    room.write_text("# 群聊记录\n", encoding="utf-8")
+    status = gc.append_room_section(
+        room, "baijingjing", "今晚聊放下", "2026-12-31-晚", _room_entries())
+    assert status == "appended"
+    text = room.read_text(encoding="utf-8")
+    assert "## 2026-12-31" in text and "主持：白晶晶" in text
+    assert "话题：今晚聊放下" in text
+    assert "第一轮至尊宝原话。" in text
+    assert "第二轮（自愿）" in text and "第二轮补充原话。" in text
+    assert "（本轮未回复）" in text and "（第二轮未发言）" in text
+    # Idempotent: second call changes nothing.
+    assert gc.append_room_section(
+        room, "baijingjing", "今晚聊放下", "2026-12-31-晚",
+        _room_entries()) == "exists"
+    assert room.read_text(encoding="utf-8") == text
+
+
+def test_append_room_section_repairs_skeleton(tmp_path):
+    # 2026-12-31 regression: worker appended heading + topic + round-2
+    # marker only; all speeches missing. Code must repair in place.
+    room = tmp_path / "room.md"
+    room.write_text(
+        "## 2026-12-30 20:00 [群聊·晚/主持：至尊宝]\n\n话题：昨晚的话题\n\n"
+        "🐵 至尊宝：昨晚原话。\n\n"
+        "## 2026-12-31 20:00 [群聊·晚/主持：白晶晶]\n\n"
+        "话题：今晚聊放下\n\n第二轮（自愿）\n",
+        encoding="utf-8")
+    status = gc.append_room_section(
+        room, "baijingjing", "今晚聊放下", "2026-12-31-晚", _room_entries())
+    assert status == "repaired"
+    text = room.read_text(encoding="utf-8")
+    assert "昨晚原话。" in text  # earlier section untouched
+    assert text.count("## 2026-12-31") == 1
+    assert "## 2026-12-31 20:00 [群聊·晚/主持：白晶晶]" in text
+    assert "第一轮至尊宝原话。" in text and "第二轮补充原话。" in text
