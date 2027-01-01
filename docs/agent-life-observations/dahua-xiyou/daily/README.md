@@ -55,3 +55,4 @@ Daily excerpts of the Dahua Xiyou group chats and private chats, exported by Zix
 - [2026-12-28](2026-12-28/r001/) — latest revision: r001
 - [2026-12-29](2026-12-29/r001/) — latest revision: r001
 - [2026-12-30](2026-12-30/r001/) — latest revision: r001
+- [2026-12-31](2026-12-31/r001/) — latest revision: r001
