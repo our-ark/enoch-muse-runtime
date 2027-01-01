@@ -21,10 +21,9 @@ This module is the reusable, scheduler-agnostic part of that fix:
   ``request_id`` matches (no ``.json`` suffix) and whose ``attempt``
   string equals the inbox attempt. ``attempt`` is a hex nonce; it is
   only ever compared as a string.
-- ``append_audit(...)`` -- one JSON line per inference: agent id,
-  request id, attempt, the actual inference context id (fresh per
-  request), job id, and an input digest (sha256 + char count), so
-  isolation can be audited after the fact.
+- ``append_audit(...)`` -- one JSON line per inference with a local
+  audit id, the context id if supplied by the runtime, agent id,
+  request id, attempt, job id and an input digest.
 - ``inject_marker_test(...)`` / ``verify_marker_test(...)`` -- the
   controlled test: give each agent a different random private marker
   in an otherwise identical request, trigger inference, and check
@@ -130,13 +129,14 @@ def append_audit(
     output_chars: int,
     context_id: str | None = None,
 ) -> dict:
-    """Append one audit line for a single isolated inference."""
+    """Record an inference. A local audit id identifies only the log entry."""
     entry = {
+        "audit_id": str(uuid.uuid4()),
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "agent_id": agent_id,
         "request_id": request_id,
         "attempt": attempt,
-        "context_id": context_id or str(uuid.uuid4()),
+        "context_id": (context_id or "").strip() or None,
         "job_id": job_id,
         "input_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
         "input_chars": len(message),
@@ -154,6 +154,8 @@ def inject_marker_test(mailboxes: dict[str, Path]) -> dict:
     ``mailboxes`` maps agent_id -> mailbox dir. Returns the test
     record (markers, request ids, input digests) for later verify.
     """
+    if len(mailboxes) < 2:
+        raise ValueError("A cross-agent marker test needs at least two agents")
     test_id = secrets.token_hex(6)
     record: dict = {"test_id": test_id, "injected_at": time.time(), "agents": {}}
     for agent_id, mailbox in mailboxes.items():
@@ -194,20 +196,43 @@ def inject_marker_test(mailboxes: dict[str, Path]) -> dict:
     return record
 
 
+def _marker_reply(mailbox: Path | None, expected: dict) -> tuple[str, str | None]:
+    """Return only correlated text, or a reason to keep waiting."""
+    if mailbox is None:
+        return "", "missing_mailbox"
+    request_id = expected["request_id"]
+    reply = _load(mailbox / "outbox" / f"{request_id}.json")
+    if reply is None:
+        return "", "missing_reply"
+    # A stale file can contain the correct marker.
+    if reply.get("request_id") != request_id:
+        return "", "request_id_mismatch"
+    if reply.get("attempt") != expected["attempt"]:
+        return "", "attempt_mismatch"
+    text = reply.get("text")
+    return (text if isinstance(text, str) else ""), None
+
+
 def verify_marker_test(record: dict, mailboxes: dict[str, Path]) -> dict:
-    """Check each agent's output holds only its own marker."""
-    markers = {a: v["marker"] for a, v in record["agents"].items()}
+    """Check all enrolled agents. A failed check takes precedence over pending ones."""
+    agents = record["agents"]
+    if len(agents) < 2:
+        raise ValueError("A cross-agent marker test needs at least two agents")
+    markers = {a: v["marker"] for a, v in agents.items()}
     result: dict = {"test_id": record["test_id"], "agents": {}}
     verdict = "pass"
-    for agent_id, mailbox in mailboxes.items():
-        request_id = record["agents"][agent_id]["request_id"]
-        reply = _load(mailbox / "outbox" / f"{request_id}.json")
-        text = str(reply.get("text") or "") if reply else ""
+    for agent_id, expected in agents.items():
+        text, reason = _marker_reply(mailboxes.get(agent_id), expected)
         others = [a for a, m in markers.items() if a != agent_id and m in text]
         own = markers[agent_id] in text
-        if not own or others:
-            verdict = "fail" if reply else "pending"
+        if reason is not None:
+            if verdict == "pass":
+                verdict = "pending"
+        elif others or not own:
+            reason = "foreign_marker" if others else "missing_own_marker"
+            verdict = "fail"
         result["agents"][agent_id] = {
+            "reason": reason,
             "output": text,
             "own_marker_present": own,
             "other_markers_present": others,
